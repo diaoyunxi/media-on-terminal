@@ -30,10 +30,25 @@ from typing import List, Optional, Dict, Any, Tuple
 from mp.lyrics import OnlineLyricsFetcher
 from mp.config import Config
 
-def _validate_url_scheme(url: str, allowed: tuple = ("http://", "https://")) -> str:
-    """校验 URL 协议白名单，防止 SSRF (CWE-918)"""
-    if not url.startswith(allowed):
-        raise ValueError(f"不允许的 URL 协议: {url[:20]}")
+def _validate_url_scheme(url: str, allowed: tuple = ("http", "https")) -> str:
+    """校验 URL 协议白名单，防止 file:// 等协议滥用与内网 SSRF (CWE-918)。
+
+    返回原 URL；非法时抛 ValueError。本函数必须在实际发起请求/传给 ffplay
+    之前调用——仅定义而不调用等于没有防护。
+    """
+    import ipaddress
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in allowed or not parsed.netloc:
+        raise ValueError(f"不允许的 URL 协议或缺少主机名: {url[:40]}")
+    host = (parsed.hostname or "").strip("[]")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return url  # 普通域名交给 DNS 解析
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        raise ValueError(f"不允许访问内网/保留地址: {host}")
     return url
 
 
@@ -66,6 +81,11 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
 
     def _download_url_to_file(url: str, save_path: Path, timeout: int = 120) -> bool:
         """下载 URL 到文件，带进度显示"""
+        try:
+            url = _validate_url_scheme(url)
+        except ValueError as e:
+            print(f"  下载失败: {e}")
+            return False
         try:
             req = urllib.request.Request(url, headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -106,6 +126,12 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
             'quit'       - 退出
             'search'     - 重新搜索
         """
+        try:
+            url = _validate_url_scheme(url)
+        except ValueError as e:
+            print(f"  试听失败: {e}")
+            return "quit"
+
         print(f"\n  试听: {title}")
         print("  ────────────────────────────────────")
         print("  [d] 下载此版本  [n] 换一个版本")
