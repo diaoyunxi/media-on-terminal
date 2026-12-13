@@ -20,6 +20,8 @@ import struct
 import zipfile
 import tempfile
 import base64
+import ipaddress
+import socket
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -30,27 +32,82 @@ from typing import List, Optional, Dict, Any, Tuple
 from mp.lyrics import OnlineLyricsFetcher
 from mp.config import Config
 
+
+def _is_restricted_ip(ip: ipaddress._BaseAddress) -> bool:
+    """判断 IP 是否属于不允许访问的地址。
+
+    使用 ``not ip.is_global`` 覆盖私有、回环、链路本地、保留、组播、
+    未指定地址，以及 100.64.0.0/10（Carrier-Grade NAT 共享地址空间，
+    ``ipaddress`` 不会将其标记为 private/reserved）。
+    """
+    return not ip.is_global
+
+
 def _validate_url_scheme(url: str, allowed: tuple = ("http", "https")) -> str:
     """校验 URL 协议白名单，防止 file:// 等协议滥用与内网 SSRF (CWE-918)。
 
+    检查内容：
+    1. 协议必须在白名单内且带有主机名；
+    2. 若主机名是 IP 字面量，直接检查是否为受限地址；
+    3. 若主机名是普通域名，解析其所有 A/AAAA 记录，任一记录为受限地址即拒绝。
+
     返回原 URL；非法时抛 ValueError。本函数必须在实际发起请求/传给 ffplay
     之前调用——仅定义而不调用等于没有防护。
+
+    注意：重定向目标需由调用方逐跳重新校验（下载路径使用 _safe_opener）。
     """
-    import ipaddress
     from urllib.parse import urlparse
 
     parsed = urlparse(url)
     if parsed.scheme not in allowed or not parsed.netloc:
         raise ValueError(f"不允许的 URL 协议或缺少主机名: {url[:40]}")
+
     host = (parsed.hostname or "").strip("[]")
+    if not host:
+        raise ValueError(f"URL 缺少主机名: {url[:40]}")
+
+    # 1) IP 字面量：直接判断
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return url  # 普通域名交给 DNS 解析
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-        raise ValueError(f"不允许访问内网/保留地址: {host}")
+        ip = None
+
+    if ip is not None:
+        if _is_restricted_ip(ip):
+            raise ValueError(f"不允许访问内网/保留地址: {host}")
+        return url
+
+    # 2) 普通域名：DNS 解析后检查每一条记录
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as e:
+        raise ValueError(f"无法解析主机名: {host}") from e
+
+    resolved = {info[4][0] for info in infos}
+    if not resolved:
+        raise ValueError(f"主机名无解析结果: {host}")
+
+    for rip in resolved:
+        try:
+            rip_obj = ipaddress.ip_address(rip)
+        except ValueError:
+            continue
+        if _is_restricted_ip(rip_obj):
+            raise ValueError(f"主机 {host} 解析到受限地址 {rip}")
+
     return url
 
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """在跟随每一跳重定向前重新校验目标 URL，防止重定向 SSRF。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_url_scheme(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# 下载路径统一使用该 opener，确保重定向逐跳校验
+_safe_opener = urllib.request.build_opener(_SafeRedirectHandler())
 
 
 def download_song_interactive(config: 'Config', keyword: str, output_dir: str = None):
@@ -90,7 +147,8 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
             req = urllib.request.Request(url, headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             })
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            # 使用逐跳校验重定向的 opener，而非全局 urlopen
+            with _safe_opener.open(req, timeout=timeout) as resp:
                 # 校验 HTTP 状态码，防止错误页面写入文件
                 if resp.status != 200:
                     print(f"  下载失败: HTTP {resp.status}")
@@ -121,16 +179,16 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
         """使用 ffplay 试听歌曲，返回用户最终选择
 
         返回:
-            'download'  - 下载
-            'next'       - 找另一个版本
-            'quit'       - 退出
-            'search'     - 重新搜索
+            'd' - 下载
+            'n' - 找另一个版本
+            's' - 重新搜索
+            'q' - 退出
         """
         try:
             url = _validate_url_scheme(url)
         except ValueError as e:
             print(f"  试听失败: {e}")
-            return "quit"
+            return "q"
 
         print(f"\n  试听: {title}")
         print("  ────────────────────────────────────")
@@ -313,7 +371,7 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
         # 步骤5: 试听 + 用户选择
         action = _preview_play(song_url, song_name)
 
-        if action == 'q':
+        if action in ('q', 'quit'):
             print("已退出")
             return
         elif action == 's':
@@ -362,5 +420,3 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
         else:
             # 默认返回候选列表
             continue
-
-
