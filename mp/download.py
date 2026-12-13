@@ -110,6 +110,160 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 _safe_opener = urllib.request.build_opener(_SafeRedirectHandler())
 
 
+def _download_url_to_file(url: str, save_path: Path, timeout: int = 120) -> bool:
+    """下载 URL 到文件，带进度显示。模块级函数，便于单元测试独立调用。"""
+    try:
+        url = _validate_url_scheme(url)
+    except ValueError as e:
+        print(f"  下载失败: {e}")
+        return False
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        })
+        # 使用逐跳校验重定向的 opener，而非全局 urlopen
+        with _safe_opener.open(req, timeout=timeout) as resp:
+            # 校验 HTTP 状态码，防止错误页面写入文件
+            if resp.status != 200:
+                print(f"  下载失败: HTTP {resp.status}")
+                return False
+            total = int(resp.headers.get("Content-Length", 0))
+            written = 0
+            with open(save_path, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    written += len(chunk)
+                    if total:
+                        pct = written * 100 // total
+                        bar_w = 30
+                        filled = int(bar_w * pct / 100)
+                        bar = "█" * filled + "─" * (bar_w - filled)
+                        print(f"\r  下载进度: |{bar}| {pct}% ({written}/{total})", end="")
+            if total:
+                print()
+        return True
+    except Exception as e:
+        print(f"\n  下载失败: {e}")
+        return False
+
+
+def _preview_play(url: str, title: str) -> str:
+    """使用 ffplay 试听歌曲，返回用户最终选择。模块级函数，便于单元测试独立调用。
+
+    返回:
+        'd' - 下载
+        'n' - 找另一个版本
+        's' - 重新搜索
+        'q' - 退出
+    """
+    import select
+
+    try:
+        url = _validate_url_scheme(url)
+    except ValueError as e:
+        print(f"  试听失败: {e}")
+        return "q"
+
+    print(f"\n  试听: {title}")
+    print("  ────────────────────────────────────")
+    print("  [d] 下载此版本  [n] 换一个版本")
+    print("  [s] 重新搜索    [q] 退出")
+    print("  [空格] 暂停/继续  [←/→] 快进/快退")
+    print("  ────────────────────────────────────")
+    print("  ▶ 正在播放...")
+
+    try:
+        # 使用 ffplay 播放，-nodisp 隐藏视频窗口，-autoexit 自动退出
+        proc = subprocess.Popen(
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", url],  # noqa: S607 — user-installed media tool
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        print("  错误: 未找到 ffplay，请安装 ffmpeg")
+        choice = input("  \n  输入选择 [d/n/s/q]: ").strip().lower()
+        return choice
+
+    # 非阻塞读取用户输入
+    import tty
+    import termios
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        choice = ""
+        while proc.poll() is None:
+            if select.select([sys.stdin], [], [], 0.2)[0]:
+                ch = sys.stdin.read(1)
+                if ch in ('d', 'D', 'n', 'N', 's', 'S', 'q', 'Q', '\x03'):
+                    choice = ch.lower()
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    break
+                elif ch == ' ':
+                    try:
+                        proc.stdin.write(b' ')
+                        proc.stdin.flush()
+                    except (OSError, IOError):
+                        pass
+                elif ch == '\x1b':
+                    # 可能是 Escape 键或方向键开头
+                    # 尝试读取剩余序列（50ms 内）
+                    seq = ""
+                    try:
+                        while select.select([sys.stdin], [], [], 0.05)[0]:
+                            seq += sys.stdin.read(1)
+                    except (OSError, IOError):
+                        pass
+                    if seq:
+                        # 方向键序列，转发给 ffplay
+                        try:
+                            proc.stdin.write(('\x1b' + seq).encode())
+                            proc.stdin.flush()
+                        except Exception:
+                            pass
+                    else:
+                        # 纯 Escape 键 = 退出
+                        choice = 'q'
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        break
+                else:
+                    # 其他键，转发给 ffplay
+                    try:
+                        proc.stdin.write(ch.encode())
+                        proc.stdin.flush()
+                    except (OSError, IOError):
+                        pass
+        if proc.poll() is not None and not choice:
+            # 播放完毕，等待用户选择
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            print("\n  ▶ 播放完毕")
+            choice = input("  输入选择 [d/n/s/q]: ").strip().lower()
+            return choice
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    return choice
+
+
 def download_song_interactive(config: 'Config', keyword: str, output_dir: str = None):
     """交互式歌曲下载：搜索 → 试听 → 选择下载（含歌词）
 
@@ -124,8 +278,6 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
     :param keyword: 搜索关键词，'__interactive__' 表示进入交互搜索
     :param output_dir: 下载输出目录，默认当前目录
     """
-    import select
-
     out_dir = Path(output_dir) if output_dir else Path.cwd()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -135,156 +287,6 @@ def download_song_interactive(config: 'Config', keyword: str, output_dir: str = 
     def _safe_filename(s: str) -> str:
         """清理文件名中的非法字符"""
         return re.sub(r'[\\/*?:"<>|]', '_', s)
-
-    def _download_url_to_file(url: str, save_path: Path, timeout: int = 120) -> bool:
-        """下载 URL 到文件，带进度显示"""
-        try:
-            url = _validate_url_scheme(url)
-        except ValueError as e:
-            print(f"  下载失败: {e}")
-            return False
-        try:
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            })
-            # 使用逐跳校验重定向的 opener，而非全局 urlopen
-            with _safe_opener.open(req, timeout=timeout) as resp:
-                # 校验 HTTP 状态码，防止错误页面写入文件
-                if resp.status != 200:
-                    print(f"  下载失败: HTTP {resp.status}")
-                    return False
-                total = int(resp.headers.get("Content-Length", 0))
-                written = 0
-                with open(save_path, "wb") as f:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        written += len(chunk)
-                        if total:
-                            pct = written * 100 // total
-                            bar_w = 30
-                            filled = int(bar_w * pct / 100)
-                            bar = "█" * filled + "─" * (bar_w - filled)
-                            print(f"\r  下载进度: |{bar}| {pct}% ({written}/{total})", end="")
-                if total:
-                    print()
-            return True
-        except Exception as e:
-            print(f"\n  下载失败: {e}")
-            return False
-
-    def _preview_play(url: str, title: str) -> str:
-        """使用 ffplay 试听歌曲，返回用户最终选择
-
-        返回:
-            'd' - 下载
-            'n' - 找另一个版本
-            's' - 重新搜索
-            'q' - 退出
-        """
-        try:
-            url = _validate_url_scheme(url)
-        except ValueError as e:
-            print(f"  试听失败: {e}")
-            return "q"
-
-        print(f"\n  试听: {title}")
-        print("  ────────────────────────────────────")
-        print("  [d] 下载此版本  [n] 换一个版本")
-        print("  [s] 重新搜索    [q] 退出")
-        print("  [空格] 暂停/继续  [←/→] 快进/快退")
-        print("  ────────────────────────────────────")
-        print("  ▶ 正在播放...")
-
-        try:
-            # 使用 ffplay 播放，-nodisp 隐藏视频窗口，-autoexit 自动退出
-            proc = subprocess.Popen(
-                ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", url],  # noqa: S607 — user-installed media tool
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except FileNotFoundError:
-            print("  错误: 未找到 ffplay，请安装 ffmpeg")
-            choice = input("  \n  输入选择 [d/n/s/q]: ").strip().lower()
-            return choice
-
-        # 非阻塞读取用户输入
-        import tty
-        import termios
-
-        fd = sys.stdin.fileno()
-        old_settings = termios.tcgetattr(fd)
-        try:
-            tty.setcbreak(fd)
-            choice = ""
-            while proc.poll() is None:
-                if select.select([sys.stdin], [], [], 0.2)[0]:
-                    ch = sys.stdin.read(1)
-                    if ch in ('d', 'D', 'n', 'N', 's', 'S', 'q', 'Q', '\x03'):
-                        choice = ch.lower()
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                        break
-                    elif ch == ' ':
-                        try:
-                            proc.stdin.write(b' ')
-                            proc.stdin.flush()
-                        except (OSError, IOError):
-                            pass
-                    elif ch == '\x1b':
-                        # 可能是 Escape 键或方向键开头
-                        # 尝试读取剩余序列（50ms 内）
-                        seq = ""
-                        try:
-                            while select.select([sys.stdin], [], [], 0.05)[0]:
-                                seq += sys.stdin.read(1)
-                        except (OSError, IOError):
-                            pass
-                        if seq:
-                            # 方向键序列，转发给 ffplay
-                            try:
-                                proc.stdin.write(('\x1b' + seq).encode())
-                                proc.stdin.flush()
-                            except Exception:
-                                pass
-                        else:
-                            # 纯 Escape 键 = 退出
-                            choice = 'q'
-                            proc.terminate()
-                            try:
-                                proc.wait(timeout=2)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                            break
-                    else:
-                        # 其他键，转发给 ffplay
-                        try:
-                            proc.stdin.write(ch.encode())
-                            proc.stdin.flush()
-                        except (OSError, IOError):
-                            pass
-            if proc.poll() is not None and not choice:
-                # 播放完毕，等待用户选择
-                termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-                print("\n  ▶ 播放完毕")
-                choice = input("  输入选择 [d/n/s/q]: ").strip().lower()
-                return choice
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-
-        return choice
 
     def _download_lyrics_for(candidate: Tuple[str, str, str, str], save_dir: Path) -> Optional[Path]:
         """下载候选歌曲的歌词"""
