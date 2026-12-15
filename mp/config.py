@@ -143,11 +143,15 @@ class ConfigBackup:
 
         try:
             with zipfile.ZipFile(input_path, 'r') as zf:
-                # 安全检查：阻止 zip slip 攻击
+                # 安全检查：阻止 zip slip 攻击。
+                # 不能用字符串前缀 startswith：/home/u/.config/mp-evil 也会
+                # 以 /home/u/.config/mp 开头而被放行。用 parents 做真实归属判断，
+                # 与 mp/updater.py 中 _apply_zip_update 的写法保持一致。
                 members = zf.namelist()
+                config_root = CONFIG_DIR.resolve()
                 for m in members:
                     target = (CONFIG_DIR / m).resolve()
-                    if not str(target).startswith(str(CONFIG_DIR.resolve())):
+                    if target != config_root and config_root not in target.parents:
                         print(f"✗ 检测到非法路径: {m}")
                         return False
                 # 确保目录存在
