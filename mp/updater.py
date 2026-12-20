@@ -277,12 +277,29 @@ def _verify_download_sha256(content, checksum_url, asset_name=""):
         # 计算实际内容的 SHA256
         actual_hash = hashlib.sha256(content).hexdigest()
         # 解析校验文件，格式: <sha256>  <filename>（每行一条）
-        for line in checksum_data.splitlines():
-            parts = line.strip().split(None, 1)
+        lines = [line.strip() for line in checksum_data.splitlines() if line.strip()]
+        # 单行仅含 hash（无文件名）的校验文件同样有效：它就是针对本次下载的。
+        # 旧实现要求 not asset_name，而调用方总会传 asset_name，导致这类校验
+        # 文件永远走不到、直接降级跳过。
+        if len(lines) == 1 and len(lines[0].split(None, 1)) == 1:
+            if lines[0].lower() == actual_hash.lower():
+                print("  SHA256 校验通过")
+                return True
+            print("  SHA256 校验失败！下载内容可能被篡改")
+            print(f"    期望: {lines[0]}")
+            print(f"    实际: {actual_hash}")
+            return False
+
+        for line in lines:
+            parts = line.split(None, 1)
             if len(parts) >= 2:
                 expected_hash, fname = parts[0], parts[1].strip()
-                # 匹配文件名（支持 * 前缀通配符）
-                if asset_name and fname.lstrip('*') in asset_name:
+                # GNU coreutils 的二进制模式用 '*' 标记文件名；SHA256SUMS 也
+                # 常写成 dist/xxx.zip。只认「完全相等或 basename 相等」，不能
+                # 用 fname in asset_name（方向反了且会误匹配短文件名）。
+                name = fname.lstrip('*')
+                basename = name.replace('\\', '/').rsplit('/', 1)[-1]
+                if asset_name and (name == asset_name or basename == asset_name):
                     if expected_hash.lower() == actual_hash.lower():
                         print("  SHA256 校验通过")
                         return True
@@ -291,11 +308,6 @@ def _verify_download_sha256(content, checksum_url, asset_name=""):
                         print(f"    期望: {expected_hash}")
                         print(f"    实际: {actual_hash}")
                         return False
-            elif len(parts) == 1 and not asset_name:
-                # 单行仅含 hash（无文件名）
-                if parts[0].lower() == actual_hash.lower():
-                    print("  SHA256 校验通过")
-                    return True
         # 校验文件存在但未找到匹配的条目
         print(f"  SHA256 校验文件中未找到 {asset_name or '文件'} 的条目，跳过校验（降级）")
         return True
