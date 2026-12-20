@@ -95,24 +95,30 @@ def get_pip_install_args():
 
 
 
-def install_system_dependencies():
-    """安装系统级依赖（Linux需要）
+def _confirm_system_install(packages: str) -> bool:
+    """请求用户确认一次 sudo 特权安装；未确认返回 False。
 
-    安全提示：自动使用 sudo 安装系统依赖存在安全风险，
-    此处添加用户确认环节，避免未经授权的特权操作。
+    自动使用 sudo 安装系统依赖存在安全风险，所有走 sudo 的路径都必须
+    先经过这里，避免某条安装链路绕过确认。
     """
+    try:
+        confirm = input(f"即将使用 sudo 安装系统依赖 ({packages})，是否继续？(y/N): ")
+    except (EOFError, KeyboardInterrupt):
+        print("已取消安装")
+        return False
+    if confirm.strip().lower() != 'y':
+        print("已取消安装，部分功能可能不可用")
+        return False
+    return True
+
+
+def install_system_dependencies():
+    """安装系统级依赖（Linux需要）"""
     system = platform.system()
     if system == "Linux":
         try:
             if subprocess.run(['which', 'apt'], capture_output=True, timeout=30).returncode == 0:
-                # 添加用户确认，避免未经授权自动使用 sudo
-                try:
-                    confirm = input("即将使用 sudo 安装系统依赖 (libsdl2-2.0-0, libsdl2-mixer-2.0-0)，是否继续？(y/N): ")
-                except (EOFError, KeyboardInterrupt):
-                    print("已取消安装")
-                    return
-                if confirm.lower() != 'y':
-                    print("已取消安装，部分功能可能不可用")
+                if not _confirm_system_install("libsdl2-2.0-0, libsdl2-mixer-2.0-0"):
                     return
                 subprocess.run(['sudo', 'apt', 'install', '-y', 'libsdl2-2.0-0', 'libsdl2-mixer-2.0-0'],
                                check=True, timeout=120)
@@ -178,6 +184,13 @@ def check_ffmpeg():
                 else:
                     raise Exception("Homebrew未安装")
             elif system == "Linux":
+                # apt/pacman/dnf 三条分支都要用 sudo，先统一取得用户确认；
+                # 否则单纯启动播放器（不缺 pygame）也会静默触发特权安装。
+                if not _confirm_system_install("ffmpeg"):
+                    print("\n请手动安装ffmpeg")
+                    print("  sudo apt install ffmpeg  # Debian/Ubuntu")
+                    print("  sudo pacman -S ffmpeg    # Arch")
+                    return
                 if shutil.which('apt'):
                     subprocess.run(['sudo', 'apt', 'update'], check=True, timeout=120)
                     subprocess.run(['sudo', 'apt', 'install', '-y', 'ffmpeg'], check=True, timeout=300)
