@@ -6,6 +6,7 @@ import sys
 import os
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = '1'
 import re
+import math
 import signal
 import platform
 import subprocess
@@ -30,7 +31,29 @@ from typing import List, Optional, Dict, Any, Tuple
 
 class MediaInfo:
     """媒体信息类"""
-    
+
+    @staticmethod
+    def _to_float(value: Any, default: float = 0.0) -> float:
+        """把 ffprobe 字段转成 float。
+
+        ffprobe 常把未知值报成 "N/A"，直接 float() 会抛 ValueError，
+        进而被 get_info 的外层 except 吞掉，连带丢掉标题、艺术家等
+        已经解析成功的信息。这里按字段容错，坏字段只回退到默认值。
+        """
+        try:
+            result = float(value)
+        except (TypeError, ValueError):
+            return default
+        return result if math.isfinite(result) else default
+
+    @staticmethod
+    def _to_int(value: Any, default: int = 0) -> int:
+        """把 ffprobe 字段转成 int（"N/A" 等无效值回退到默认值）。"""
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
     @staticmethod
     def get_info(file_path: Path) -> Dict[str, Any]:
         """获取媒体文件的详细信息"""
@@ -71,14 +94,15 @@ class MediaInfo:
                 # 格式信息
                 if 'format' in data:
                     fmt = data['format']
-                    info['duration'] = float(fmt.get('duration', 0))
-                    info['bit_rate'] = int(fmt.get('bit_rate', 0))
-                    
-                    # 标签信息
-                    tags = fmt.get('tags', {})
-                    info['title'] = tags.get('title', '')
-                    info['artist'] = tags.get('artist', tags.get('ARTIST', ''))
-                    info['album'] = tags.get('album', tags.get('ALBUM', ''))
+                    info['duration'] = MediaInfo._to_float(fmt.get('duration', 0))
+                    info['bit_rate'] = MediaInfo._to_int(fmt.get('bit_rate', 0))
+
+                    # 标签信息（tags 可能缺失或为 null）
+                    tags = fmt.get('tags') or {}
+                    if isinstance(tags, dict):
+                        info['title'] = tags.get('title', '')
+                        info['artist'] = tags.get('artist', tags.get('ARTIST', ''))
+                        info['album'] = tags.get('album', tags.get('ALBUM', ''))
                 
                 # 流信息
                 for stream in data.get('streams', []):
@@ -86,19 +110,21 @@ class MediaInfo:
                     
                     if codec_type == 'audio' and info['channels'] == 0:
                         info['codec'] = stream.get('codec_name', '')
-                        info['sample_rate'] = int(stream.get('sample_rate', 0))
+                        info['sample_rate'] = MediaInfo._to_int(stream.get('sample_rate', 0))
                         info['channels'] = stream.get('channels', 0)
-                    
+
                     elif codec_type == 'video' and info['width'] == 0:
                         info['width'] = stream.get('width', 0)
                         info['height'] = stream.get('height', 0)
-                        
-                        # 获取帧率
-                        fps_str = stream.get('r_frame_rate', '0/1')
+
+                        # 获取帧率：num/den 任一侧非法或分母为 0 都只忽略帧率
+                        fps_str = str(stream.get('r_frame_rate', '0/1'))
                         if '/' in fps_str:
-                            num, den = fps_str.split('/')
-                            if int(den) > 0:
-                                info['fps'] = float(num) / float(den)
+                            num, den = fps_str.split('/', 1)
+                            num_val = MediaInfo._to_float(num)
+                            den_val = MediaInfo._to_float(den)
+                            if den_val > 0:
+                                info['fps'] = num_val / den_val
         
         except Exception:
             pass
