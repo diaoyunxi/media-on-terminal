@@ -393,36 +393,87 @@ def _apply_zip_update(zip_path, install_root):
         print("  全部 .py 文件语法校验通过")
 
         # --- 校验全部通过，开始替换 ---
-        # 1) 替换 mp.py（安装根目录下的启动器）
+        # 先备份全部旧目标，再统一替换；任一步失败都整体回滚。原实现先直接
+        # 覆盖 mp.py 再处理 mp/，若重命名/复制失败会留下"新 mp.py + 旧 mp/"
+        # 的半更新状态，且 os.rename 的异常根本不在 try 内。
         target_mp_py = os.path.join(install_root, "mp.py")
-        shutil.copy2(new_mp_py, target_mp_py)
-
-        # 2) 替换 mp/ 包目录：先重命名旧目录，再复制新目录，最后删除旧目录
-        #    采用重命名中间步骤，确保复制中途失败时可恢复旧目录
         old_pkg_dir = os.path.join(install_root, "mp")
         backup_pkg_dir = old_pkg_dir + ".old"
+        backup_mp_py = target_mp_py + ".old"
+        new_install_sh = os.path.join(zip_root, "install.sh")
+        target_install_sh = os.path.join(install_root, "install.sh")
+        backup_install_sh = target_install_sh + ".old"
+
+        def remove_backup(path):
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.exists(path):
+                os.remove(path)
+
         # 清理可能残留的上次失败备份
-        if os.path.exists(backup_pkg_dir):
-            shutil.rmtree(backup_pkg_dir, ignore_errors=True)
-        os.rename(old_pkg_dir, backup_pkg_dir)
+        for path in (backup_pkg_dir, backup_mp_py, backup_install_sh):
+            remove_backup(path)
+
+        had_mp_py = os.path.isfile(target_mp_py)
+        had_pkg_dir = os.path.isdir(old_pkg_dir)
+        had_install_sh = os.path.isfile(target_install_sh)
+
+        # 备份阶段：此时还没有任何已安装文件被替换，失败只需清理备份。
         try:
-            shutil.copytree(new_pkg_dir, old_pkg_dir)
-            # 复制成功，删除旧目录备份
-            shutil.rmtree(backup_pkg_dir, ignore_errors=True)
+            if had_mp_py:
+                shutil.copy2(target_mp_py, backup_mp_py)
+            if had_install_sh:
+                shutil.copy2(target_install_sh, backup_install_sh)
+            if had_pkg_dir:
+                os.rename(old_pkg_dir, backup_pkg_dir)
         except Exception as e:
-            # 复制失败，恢复旧目录
-            print(f"  复制 mp/ 目录失败，恢复旧目录: {e}")
-            if os.path.exists(old_pkg_dir):
-                shutil.rmtree(old_pkg_dir, ignore_errors=True)
-            os.rename(backup_pkg_dir, old_pkg_dir)
+            print(f"  备份当前安装失败，已放弃更新: {e}")
+            if had_pkg_dir and os.path.exists(backup_pkg_dir) and not os.path.exists(old_pkg_dir):
+                try:
+                    os.rename(backup_pkg_dir, old_pkg_dir)
+                except OSError as restore_err:
+                    print(f"  恢复 mp/ 目录失败: {restore_err}")
+            remove_backup(backup_mp_py)
+            remove_backup(backup_install_sh)
             return False
 
-        # 3) 替换 install.sh（如果 zip 中包含）
-        new_install_sh = os.path.join(zip_root, "install.sh")
-        if os.path.isfile(new_install_sh):
-            target_install_sh = os.path.join(install_root, "install.sh")
-            shutil.copy2(new_install_sh, target_install_sh)
+        def rollback():
+            """把已安装文件恢复到替换前的状态（尽力而为）。"""
+            if os.path.isdir(old_pkg_dir):
+                shutil.rmtree(old_pkg_dir, ignore_errors=True)
+            elif os.path.exists(old_pkg_dir):
+                os.remove(old_pkg_dir)
+            if os.path.exists(backup_pkg_dir):
+                try:
+                    os.rename(backup_pkg_dir, old_pkg_dir)
+                except OSError as e:
+                    print(f"  恢复 mp/ 目录失败: {e}")
+            for backup, target, had in (
+                (backup_mp_py, target_mp_py, had_mp_py),
+                (backup_install_sh, target_install_sh, had_install_sh),
+            ):
+                if os.path.exists(target):
+                    os.remove(target)
+                if had and os.path.exists(backup):
+                    try:
+                        shutil.copy2(backup, target)
+                    except OSError as e:
+                        print(f"  恢复 {target} 失败: {e}")
 
+        try:
+            shutil.copy2(new_mp_py, target_mp_py)
+            shutil.copytree(new_pkg_dir, old_pkg_dir)
+            if os.path.isfile(new_install_sh):
+                shutil.copy2(new_install_sh, target_install_sh)
+        except Exception as e:
+            print(f"  应用更新失败，已回滚到更新前状态: {e}")
+            rollback()
+            for path in (backup_pkg_dir, backup_mp_py, backup_install_sh):
+                remove_backup(path)
+            return False
+
+        for path in (backup_pkg_dir, backup_mp_py, backup_install_sh):
+            remove_backup(path)
         return True
     finally:
         # 清理临时解压目录
